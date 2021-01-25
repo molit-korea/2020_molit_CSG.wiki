@@ -1021,92 +1021,1076 @@ plt.show()
 
 확진자 수는 종교,임시 카테고리(신천지 등)에서 가장 많았고, 다음으로 기독교, 종합병원, 사무실/오피스텔/공장 (다단계 등), 나이트클럽, 요양병원, 정신병원 순이였습니다.
 
+
+## 2. 안전도 산출
+
+안전도는 다음과 같은 식으로 산출됩니다.
+
+base score : 각 집단감염이 발생한 장소의 감염자수 / 총 집단감염 감염자 수
+
+소분류 점수 (bot_cat_score) : 소분류별로 base score을 전부 다 더한 뒤 * 1000
+
+중분류 점수 (mid_cat_score): 중분류에 해당하는 소분류들의 점수를 다 더한 뒤 * 0.1
+
+ex) '종교' 중분류 점수 = (기독교 점수 + 불교 점수 + 천주교 점수 + ... ) *0.1
+
+유동인구 점수 (fp_score): sum(연령대별 유동인구 수 x 연령대별 확진자 비율 ) x 0.01
+
+최종 점수 (final score): 소분류 점수 + 중분류 점수 + 유동인구 점수
+
+각 건물의 안전도
+
+각 건물별로 최종 점수를 누적함.
+
+ex) OO동 ACE빌딩 : 1층 스타벅스 점수 + 2층 노래방 점수 + 3층 보드게임방 점수 + ...
+
+즉, 안전도가 0에 가까울 수록 안전함. 안전도가 클 수록 위험합니다.
+
+### 2.1 데이터 전처리
+
+소상공인시장진흥공단에서 서울시의 거의 대부분의 업체들을 상세하게 기록해 두었지만,
+
+종교, 병원, 요양원 등 특정 다중이용시설군의 정보가 누락되어있어 종교와 병원 등의 정보가 공공데이터 포털에 잘 올라와 있는 성동구를 대상으로 안전도를 산출하고 시각화하게 되었습니다.
+
 <pre>
 <code>
+#소상공인시장진흥공단_상가(상권)정보_서울 https://www.data.go.kr/data/15059995/fileData.do
+Seoul = pd.read_csv('/content/drive/My Drive/hakerton/Shopping/Shopping_Seoul_202006.csv', sep='|')
+Seoul = pd.DataFrame(Seoul)
+Seoul = Seoul.drop(Seoul.columns[[0,3,4,9,10,11,12,13,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36]],axis=1)
+</code>
+</pre>
+
+<pre>
+<code>
+#소상공인 시장 진흥공단 상가정보(서울)에 종교와 병원 등의 정보가 누락되어 있어 누락된 정보를 추가해줍니다. 
+#https://data.seoul.go.kr/dataList/OA-16479/S/1/datasetView.do 서울특별시 병원 인허가 정보 * 좌표안내 : 중부원점TM(EPSG:5174) 
+seoul_hospitals = pd.DataFrame(pd.read_csv('/content/drive/My Drive/hakerton/Seoul_hos.csv',sep=',',encoding='CP949'))
+seoul_hospitals = seoul_hospitals.drop(seoul_hospitals.columns[[0,1,2,3,4,6,7,8,9,10,11,12,13,14,15,17,19,20,21,26,27,28,29,30,32,33,34,35,36,37,38,39,40]],axis=1) #필요없는 칼럼 제거
+mask = seoul_hospitals['영업상태명'].isin(['폐업']) 
+seoul_hospitals = seoul_hospitals[~mask]
+seoul_hospitals = seoul_hospitals.drop(seoul_hospitals.columns[[0,6,7]],axis=1)
+seoul_hospitals['시군구명'] = seoul_hospitals.도로명주소.str.split(' ').str[1]  #도로명주소에서 구 정보 추출
+#업종 소분류코드 레이블
+seoul_hospitals['상권업종소분류코드'] = 'S01B02'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='종합병원', '상권업종소분류코드'] = 'S01B01'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='치과병원', '상권업종소분류코드'] = 'S01B03'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='요양병원(일반요양병원)', '상권업종소분류코드'] = 'S07B05'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='한방병원', '상권업종소분류코드'] = 'S01B05'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='요양병원(노인병원)', '상권업종소분류코드'] = 'S01B17'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='요양병원(장애인의료재활시설)', '상권업종소분류코드'] = 'S01B03'
+seoul_hospitals.loc[seoul_hospitals['업태구분명']=='요양병원(정신병원)', '상권업종소분류코드'] = 'S01B19'
+#좌표변환 // 중부원점TM(EPSG:5174) -> WGS84 경위도 (EPSG:4326)
+transformer = Transformer.from_crs('epsg:5174','epsg:4326')
+def transform_TM_to_w84(df):
+    return pd.Series(transformer.transform(df['좌표정보(Y)'],df['좌표정보(X)']), index=['좌표정보(X)','좌표정보(Y)'])
+seoul_hospitals[['위도', '경도']] = seoul_hospitals.apply(transform_TM_to_w84, axis=1)
+seoul_hospitals = seoul_hospitals[seoul_hospitals['도로명주소'].notnull()] #도로명 주소가 누락된 장소는 좌표를 구할 수 없음
+</code>
+</pre>
+
+<pre>
+<code>
+#좌표가 누락된 정보들을 도로명 주소와 국토교통부 V world geocoder API를 이용해 구해줍니다.
+#http://www.vworld.kr/dev/v4dv_geocoderguide2_s001.do
+
+for address in tqdm(list(seoul_hospitals[seoul_hospitals['위도']==np.inf]['도로명주소'])):
+    try:    
+        address = address
+        key = #키는 비공개합니다.
+        url = 'http://api.vworld.kr/req/address?'
+        params = {'service': 'address', 'version':2.0, 'request':'GetCoord','key':key,'format':'json','type':'ROAD','address':address,'crs':'EPSG:4326'}
+        r = requests.get(url, params=params)
+        seoul_hospitals.loc[seoul_hospitals['도로명주소']==address, '경도'] = (r.json())['response']['result']['point']['x']
+        seoul_hospitals.loc[seoul_hospitals['도로명주소']==address, '위도'] = (r.json())['response']['result']['point']['y']
+        time.sleep(2)
+    except:
+        pass
+
+seoul_hospitals.drop(['업태구분명','좌표정보(X)','좌표정보(Y)'],axis=1,inplace=True)
+seoul_hospitals.columns=['도로명주소','상호명','시군구명','상권업종소분류코드','위도','경도']
+seoul_hospitals['상권업종중분류코드']=seoul_hospitals.상권업종소분류코드.str.slice(start=0,stop=3)
+seoul_hospitals['행정동명'] = seoul_hospitals.도로명주소.str.split('(').str[-1]
+seoul_hospitals['행정동명'] = seoul_hospitals.행정동명.str.split(')').str[0]
+seoul_hospitals['위도'].isnull().sum()  #결측치 
+#병합
+Seouls = pd.concat([Seoul,seoul_hospitals],ignore_index=True)
+</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 16/16 [00:47<00:00,  2.97s/it]
+</code>
+</pre>
+
+종교정보 역시 누락되어있었는데, 서울특별시의 종교시설 데이터는 몇몇 자치구에서밖에 제공되지 않아, 성동구의 종교시설현황을 가지고 분석하게 되었습니다.
+
+<pre>
+<code>
+#서울특별시_성동구_종교시설현황 https://www.data.go.kr/data/15032591/fileData.do
+seoul_religion = pd.DataFrame(pd.read_csv('/content/drive/My Drive/hakerton/sungdong_religion.csv',sep=',',encoding='CP949'))
+seoul_religion['시군구명']='성동구'
+#소분류 코드 레이블
+seoul_religion['상권업종소분류코드'] = 'M01A01'
+seoul_religion.loc[seoul_religion['구분']=='사찰', '상권업종소분류코드'] = 'M01A02'
+seoul_religion.loc[seoul_religion['구분']=='성당', '상권업종소분류코드'] = 'M01A03'
+seoul_religion.loc[seoul_religion['구분']=='기타', '상권업종소분류코드'] = 'M01A00'
+#중분류 코드 레이블링
+seoul_religion['상권업종중분류코드']=seoul_religion.상권업종소분류코드.str.slice(start=0,stop=3)
+</code>
+</pre>
+
+<pre>
+<code>
+for address in tqdm(list(seoul_religion['소재지'])):
+    try:
+        address = address
+        key =#키는 비공개합니다.
+        url = 'http://api.vworld.kr/req/address?'
+        params = {'service': 'address', 'version':2.0, 'request':'GetCoord','key':key,'format':'json','type':'ROAD','address':address,'crs':'EPSG:4326'}
+        r = requests.get(url, params=params)
+        seoul_religion.loc[seoul_religion['소재지']==address, '경도'] = (r.json())['response']['result']['point']['x']
+        seoul_religion.loc[seoul_religion['소재지']==address, '위도'] = (r.json())['response']['result']['point']['y']
+        time.sleep(3)
+    except:
+        pass
+</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 165/165 [10:17<00:00,  3.74s/it]
 
 </code>
 </pre>
 
 <pre>
 <code>
+#소재지 도로명 주소가 잘못되어 좌표가 찾아지지 않는 장소 필터링
+seoul_religion.loc[seoul_religion['명칭']=='홍익교회', '소재지'] = '서울특별시 성동구 마장동 살곶이2길 28'
+seoul_religion.loc[seoul_religion['명칭']=='마장제일교회', '소재지'] = '서울특별시 성동구 마장동 마장로35길 76'
+seoul_religion.loc[seoul_religion['명칭']=='숭덕교회', '소재지'] = '서울특별시 성동구 금호동3가 무수막18길 38'
+seoul_religion.loc[seoul_religion['명칭']=='보덕사', '소재지'] = np.nan
+seoul_religion.loc[seoul_religion['명칭']=='대한하나님의 성회', '소재지'] = '서울 성동구 왕십리로31나길 18'
+seoul_religion = seoul_religion[seoul_religion['명칭'].notnull()]
+nulldata = list(seoul_religion[seoul_religion['경도'].isnull()]['소재지'])
+</code>
+</pre>
+
+<pre>
+<code>
+#도로명 주소를 고친 누락데이터에 대해서 다시 좌표를 구해줍니다.
+for address in tqdm(nulldata):
+    try:
+        address = address
+        key =#키는 비공개합니다.
+        url = 'http://api.vworld.kr/req/address?'
+        params = {'service': 'address', 'version':2.0, 'request':'GetCoord','key':key,'format':'json','type':'ROAD','address':address,'crs':'EPSG:4326'}
+        r = requests.get(url, params=params)
+        seoul_religion.loc[seoul_religion['소재지']==address, '경도'] = (r.json())['response']['result']['point']['x']
+        seoul_religion.loc[seoul_religion['소재지']==address, '위도'] = (r.json())['response']['result']['point']['y']
+        time.sleep(2)
+    except:
+        pass
+
+seoul_religion.drop(['구분','연락처'],axis=1,inplace=True)
+seoul_religion.columns=['상호명','도로명주소','행정동명','시군구명','상권업종소분류코드','상권업종중분류코드','경도','위도']</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 5/5 [00:09<00:00,  1.93s/it]
+</code>
+</pre>
+
+<pre>
+<code>
+#종교 정보 통합
+Seouls = pd.concat([Seouls,seoul_religion],ignore_index=True)
+</code>
+</pre>
+
+### 2.2 안전도 계산
+
+<pre>
+<code>
+#성동구 정보만 추출
+seongdong = Seouls[Seouls['시군구명']=='성동구'].copy()
+seongdong.reset_index(drop=True,inplace=True)
+seongdong.drop(['지점명','시군구명','행정동코드','법정동코드','법정동명'],axis=1,inplace=True)
+</code>
+</pre>
+
+<pre>
+<code>
+#base 점수를 구해줍니다.
+covid_group_labeled['base_score'] = (covid_group_labeled['confirmed']/covid_group_labeled['confirmed'].sum(axis=0)) 
+#소분류 점수를 구해줍니다.
+bot_cat_score = covid_group_labeled['base_score'].groupby(covid_group_labeled['cat_code']).sum() *1000
+bot_cat_score = pd.DataFrame(bot_cat_score).reset_index()
+bot_cat_score.columns=['cat_code','bot_cat_score']
+#소분류 점수를 join해줍니다.
+covid_group_botscore= covid_group_labeled.merge(bot_cat_score, on='cat_code', how='inner')
+bot_cat_score.columns=['상권업종소분류코드','bot_cat_score']
+seongdongs=seongdong.merge(bot_cat_score, on='상권업종소분류코드', how='outer')
+#중분류 점수를 구해줍니다. 
+mid_cat_score = pd.DataFrame(covid_group_botscore['bot_cat_score'].groupby(covid_group_botscore['midcat_code']).sum()) *0.1
+mid_cat_score=mid_cat_score.reset_index()
+mid_cat_score.columns=['상권업종중분류코드','mid_cat_score']
+seongdong_score = seongdongs.merge(mid_cat_score, on='상권업종중분류코드', how='outer')
+seongdong_score = seongdong_score[seongdong_score['경도'].notnull()] #결측치 제거
+</code>
+</pre>
+
+<pre>
+<code>
+#법정동명으로 구해진 곳들을 전부 행정동명으로 구해줍니다.
+seongdong_score['행정동명'].replace(
+    to_replace=['도선동', '행당동', '하왕십리동', '성수동2가', '홍익동', '용답동 JS빌딩', '왕십리제2동', '행당제1동', '행당제2동', '금호2-3가동', 
+                '성수1가제1동', '성수1가제2동', '성수2가제1동', '성수2가제3동', '왕십리성당', '마장동성당', '행당동성당', '금호동성당', '옥수동성당','성수동성당'],
+    value=['왕십리도선동', '행당1동', '왕십리도선동', '성수2가3동', '왕십리도선동', '용답동', '왕십리2동', '행당1동', '행당2동', '금호2.3가동', 
+           '성수1가1동', '성수1가2동', '성수2가1동', '성수2가3동', '왕십리도선동', '마장동', '행당2동', '금호2.3가동', '옥수동','성수1가1동'],
+    inplace=True)
+</code>
+</pre>
+
+<pre>
+<code>
+#시각화및 유동인구점수를 위한 처리
+seongdong_score['time'] = datetime.datetime(2020, 3, 3, hour=0, minute = 0)
+seongdong_score_wtime = seongdong_score.loc[seongdong_score.index.repeat(24)].copy()
+seongdong_score_wtime = seongdong_score_wtime.reset_index(drop=True)
+seongdong_score_wtd = seongdong_score_wtime.to_dict()
+#임의의 날짜 (3월 3일) 을 고름
+start = datetime.datetime(2020, 3, 3, hour=0, minute = 0)
+end = datetime.datetime(2020,3, 3, hour =23, minute = 0)
+timeindex = pd.date_range(start, end, freq='H')
+for i in range(0,len(seongdong_score_wtd['time'])):
+    seongdong_score_wtd['time'][i] = timeindex[i%24]
+seongdong_score_wtd = pd.DataFrame(seongdong_score_wtd)
+seongdong_score_wtd=seongdong_score_wtd.fillna(0)
+#유동인구 정보에서 2020년 3월 3일 성동구 정보만 가져옵니다.
+yudnog_sd = yudong[(yudong['signgu_nm']=='성동구') &(yudong['base_ymd']==20200303)].copy()
+</code>
+</pre>
+
+<pre>
+<code>
+#시간 전처리
+yudnog_sd['tmzon_se_code'].replace({0:'0000',1:'0100',2:'0200',3:'0300',4:'0400',5:'0500',6:'0600',7:'0700',8:'0800',9:'0900',10:'1000',11:'1100',12:'1200',13:'1300',14:'1400',15:'1500',16:'1600',17:'1700',18:'1800',19:'1900',20:'2000',21:'2100',22:'2200',23:'2300'},inplace=True)
+yudnog_sd['tmzon_se_code'] = yudnog_sd['tmzon_se_code'].astype(str)
+yudnog_sd['base_ymd'] = yudnog_sd['base_ymd'].astype(str)
+yudnog_sd['time'] = yudnog_sd[['base_ymd','tmzon_se_code']].apply(lambda x:' '.join(x),axis=1)
+#시간데이터로 변환
+yudnog_sd['time'] = pd.to_datetime(yudnog_sd['time'])
+yudnog_sd['agrde_se_code'].replace(
+    to_replace=['age_00', 'age_10', 'age_15', 'age_20', 'age_25', 'age_30','age_35', 'age_40', 'age_45', 'age_50', 'age_55', 'age_60','age_65', 'age_70'],
+    value=['0s', '10s', '10s', '20s', '20s', '30s','30s', '40s', '40s', '50s', '50s', '60s','60s', '70s'],
+    inplace=True)
+</code>
+</pre>
+
+<pre>
+<code>
+#연령대별로 코로나 확진비율과 유동인구를 곱해서 유동인구 점수(fp_score)를 구해줍니다.
+yudong_score = pd.DataFrame(yudnog_sd.groupby(['time','adstrd_nm','agrde_se_code'])['popltn_cascnt'].sum()).reset_index()
+yudong_score.columns=['time','행정동명','age','popltn']
+covid_seoul_age['ratio']  = covid_seoul_age['count'] / 100
+yudong_score = yudong_score.merge(covid_seoul_age, how='inner', on='age')
+yudong_score['fp_score'] = yudong_score['popltn'] * yudong_score['ratio'] * 0.01
+</code>
+</pre>
+
+<pre>
+<code>
+seongdong_score_wtd.reset_index(drop=True, inplace=True)
+#유동인구 점수를 각 시간에 맞게, 연령대별 점수를 전부 더해 유동인구 점수를 구해줍니다.
+for index in tqdm(list(seongdong_score_wtd.index)):
+    adstrd = seongdong_score_wtd.loc[index,'행정동명']
+    time = seongdong_score_wtd.loc[index,'time']
+    fpscore = yudong_score[(yudong_score['time'] == time) & (yudong_score['행정동명']== adstrd)]['fp_score'].sum()
+    seongdong_score_wtd.loc[index,'fp_score'] = fpscore
+</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 232488/232488 [12:59<00:00, 298.20it/s]
+</code>
+</pre>
+
+<pre>
+<code>
+#최종점수를 구해줍니다. 
+seongdong_score_wtd['final_score'] = seongdong_score_wtd['bot_cat_score'] + seongdong_score_wtd['mid_cat_score'] + seongdong_score_wtd['fp_score'] 
+seongdong_score_wtd.drop('도로명주소',axis=1,inplace=True)
+seongdong_score_wtd = seongdong_score_wtd.reindex(columns=['상호명','상권업종중분류코드','상권업종소분류코드','상권업종중분류명','상권업종소분류명','행정동명','위도','경도','bot_cat_score','mid_cat_score','fp_score','final_score','time','fillColor'])
+</code>
+</pre>
+
+<pre>
+<code>
+#점수에 따른 색 지정
+seongdong_score_wtd['fillColor'] = '#eb0e0e'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<140 , 'fillColor'] = '#ff2600'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<120 , 'fillColor'] = '#ff3000'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<100 , 'fillColor'] = '#ff3500'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<80 , 'fillColor'] = '#ff4000'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<60 , 'fillColor'] = '#ff5e00'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<50 , 'fillColor'] = '#ff833b'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<40 , 'fillColor'] = '#ffa069'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<35 , 'fillColor'] = '#ffaf38'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<30 , 'fillColor'] = '#ffd34d'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<25 , 'fillColor'] = '#ffe74d'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<20 , 'fillColor'] = '#ebff66'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<15 , 'fillColor'] = '#c9ff66'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<10 , 'fillColor'] = '#a8ff66'
+seongdong_score_wtd.loc[seongdong_score_wtd['final_score']<5 , 'fillColor'] = '#80ff66'
+</code>
+</pre>
+
+<pre>
+<code>
+#시각화하기 위해 행당1동, 왕십리선도동, 왕십리2동 데이터를 뽑았습니다.
+wnh = seongdong_score_wtd[(seongdong_score_wtd['행정동명']=='행당1동') | (seongdong_score_wtd['행정동명']=='왕십리도선동') | (seongdong_score_wtd['행정동명']=='왕십리2동')].copy()
+wnh.reset_index(drop=True,inplace=True)
+</code>
+</pre>
+
+### 2.3 안전도 분석
+
+유동인구는 평균적으로 11점정도를 기록하고 있었습니다.
+
+<pre>
+<code>
+seongdong_score_wtd['fp_score'].mean()
+</code>
+</pre>
+
+11.234537533432404
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd['fp_score'], kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="유동인구 점수 분포에 대한 Dist plot",xlabel="유동인구 점수",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668012-d4939a00-5f1f-11eb-8aea-1c95f7b524a1.png)
+
+위 그래프에서 KDE는 Kernel Density Estimation - 커널 밀도 추정을 의미합니다. 여기서 밀도는 확률밀도 (Probability density)입니다. KDE는 non-parametric density estimation 중 하나입니다. Kernel function을 데이터 마다 반복적으로 적용하고 전체 데이터개수로 나누어줌으로써 smooth한 확률밀도함수(PDF)를 얻는 방법입니다.
+
+최종점수는 평균적으로 14점정도를 기록하고 있었습니다.
+
+<pre>
+<code>
+seongdong_score_wtd['final_score'].mean()
+</code>
+</pre>
+
+14.759714444785414
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(15,4)
+sns.distplot(seongdong_score_wtd['final_score'], kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+sns.set_palette('RdBu')
+ax.set(title="최종 점수 분포에 대한 Dist plot",xlabel="최종 점수", ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668059-ed9c4b00-5f1f-11eb-830a-9aeeb624e62d.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(7,4)
+sns.distplot(seongdong_score_wtd['final_score'], kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="최종 점수 분포에 대한 Dist plot (특이치 제외)",xlabel="최종 점수",ylabel="Density function")
+plt.xlim(left = 0, right=220)
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668195-2e945f80-5f20-11eb-8b2d-321dd26ceffe.png)
+
+집단감염이 집중적으로 발생하고 있는 몇몇 카테고리를 제외하면, 대부분 최종점수는 유동인구의 영향을 받아 0점~50점 사이에 집중적으로 분포하고있는 것을 확인할 수 있습니다.
+
+다음부터 보여드릴 내용은 대표적인 다중이용시설에 대한 평가 결과입니다.
+
+**2.3.1 종교시설**
+
+유동인구에 따라 조금 차이는 있겠지만 종교시설은 100점~200점, 특수 카테고리 (종교,임시)는 신천지로 인해 800점의 점수를 기록해 아주 위험한 것으로 평가되었습니다.
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='M01'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668243-48ce3d80-5f20-11eb-988d-00c8b6211bf3.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A00'].sample(2)
+</code>
+</pre>
+
+
+![](https://user-images.githubusercontent.com/38639197/105668285-5d123a80-5f20-11eb-9589-e43ac5eac1ae.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A00']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="종교,임시 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668316-6c918380-5f20-11eb-85d8-02448ebef121.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A01'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668364-829f4400-5f20-11eb-8a45-97e35cbe1665.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A01']['final_score'],
+             kde=True, rug=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},ax=ax)
+ax.set(title="종교,기독교 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668402-95197d80-5f20-11eb-8d61-87657f6ea384.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A02'].sample(2)</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668432-a5c9f380-5f20-11eb-9134-d4e0ff52178a.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A02']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="종교,불교 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668623-0b1de480-5f21-11eb-8da8-696c647ae953.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A03'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668664-24bf2c00-5f21-11eb-9b20-994b2635351f.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='M01A03']['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="종교,천주교 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668694-37d1fc00-5f21-11eb-9a27-3f821860f3d7.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='S01'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668694-37d1fc00-5f21-11eb-9a27-3f821860f3d7.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='S01']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="병원 중분류 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668799-68b23100-5f21-11eb-8119-59126efc6b77.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='N01A05'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668834-79fb3d80-5f21-11eb-8e18-7b33bdf4ed5d.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='N01A05']['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="탁구장 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668884-8d0e0d80-5f21-11eb-89ee-2a5c37105c17.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='N02A01'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668910-9d25ed00-5f21-11eb-8cff-6e1b81bffd38.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='N02A01']['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="노래방 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668953-b2028080-5f21-11eb-9f2a-2fdaf2e7aea2.png)
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='P02'].sample(n=2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105668991-c181c980-5f21-11eb-8e3b-5536b2555d86.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='P02']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"}, rug=True, ax=ax)
+ax.set(title="헬스장 중분류 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669024-d0687c00-5f21-11eb-8480-35b2c3b74412.png)
+
+####2.3.6 대중목욕탕 목욕탕의 경우 0~25점, 평균 10점 기록하고 있습니다.
+
+목욕탕의 경우 현재 코로나 데이터에서는 감염 사례가 없기 때문에, 유동인구 점수만 반영되고 있습니다.
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='F09'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669089-ec6c1d80-5f21-11eb-8a7c-8c291cf41d00.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종중분류코드']=='F09']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="대중목욕탕 중분류 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669119-fbeb6680-5f21-11eb-9c1b-127efa020ff2.png)
+
+####2.3.7 카페 카페 역시 약 0~25점, 평균 13점으로 평가되었습니다.
+
+<pre>
+<code>
+seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='Q12A01'].sample(2)
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669212-1f161600-5f22-11eb-8dd2-73d31603ad06.png)
+
+<pre>
+<code>
+figure, ax = plt.subplots(nrows=1, ncols=1)
+figure.set_size_inches(5,3)
+sns.distplot(seongdong_score_wtd[seongdong_score_wtd['상권업종소분류코드']=='Q12A01']['final_score'],
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax)
+ax.set(title="카페/커피점 카테고리의 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669236-305f2280-5f22-11eb-8e82-3e9175f051db.png)
+
+참고로 시간대별로는 다음과 같은 분포를 보였습니다.
+
+<pre>
+<code>
+figure, (ax,ax2,ax3) = plt.subplots(nrows=1, ncols=3)
+figure.set_size_inches(18,3)
+sns.distplot(seongdong_score_wtd[(seongdong_score_wtd['상권업종소분류코드']=='Q12A01')&(seongdong_score_wtd['time']=='2020-03-03 18:00')]['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"},rug=True, ax=ax2)
+ax2.set(title="카페/커피점 카테고리, 18:00경 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+sns.distplot(seongdong_score_wtd[(seongdong_score_wtd['상권업종소분류코드']=='Q12A01')&(seongdong_score_wtd['time']=='2020-03-03 23:00')]['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"}, rug=True, ax=ax3)
+ax3.set(title="카페/커피점 카테고리, 23:00시경 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+sns.distplot(seongdong_score_wtd[(seongdong_score_wtd['상권업종소분류코드']=='Q12A01')&(seongdong_score_wtd['time']=='2020-03-03 11:00')]['final_score'], 
+             kde=True, kde_kws={"color": "k", "lw": 2, "label": "KDE"}, rug=True, ax=ax)
+ax.set(title="카페/커피점 카테고리, 11:00시경 최종점수에 대한 Dist plot",xlabel="최종점수 분포",ylabel="Density function")
+plt.show()
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669270-44a31f80-5f22-11eb-86bc-09d7be23d440.png)
+
+### 2.4 안전도 시각화
+
+산출한 안전도를 시간대별로 지도에 시각화해보았습니다.
+
+제출물의 용량제한으로 부득이 Folium 지도 애니메이션을 gif파일로 대체하였습니다. 원본은 https://colab.research.google.com/drive/1bfqolt23zlTydp-0HHDIdjzFIroIxRGy?usp=sharing 에서 확인하실 수 있습니다.
+
+<pre>
+<code>
+#timestamped json data 생성 함수
+def create_geojson_features (df):
+    features = []
+    
+    for _, row in df.iterrows():
+        feature = {
+            'type': 'Feature',
+            'geometry' : {
+                'type':'Point',
+                'coordinates':[float(row['경도']),float(row['위도'])]
+            },
+            'properties': {
+                'time' : pd.to_datetime(row['time'],unit='h').__str__(),
+                'style' : {'color':''},
+                'icon' : 'circle',
+                'iconstyle':{
+                    'fillColor': row['fillColor'],
+                    'fillOpacity': 0.9,
+                    'stroke' : 'true',
+                    'radius': 2
+                }
+            }
+        }
+        features.append(feature)
+    return features
+</code>
+</pre>
+
+
+<pre>
+<code>
+score_map_wnh = create_geojson_features(wnh)
+</code>
+</pre>
+
+<pre>
+<code>
+m = folium.Map(location = [37.56310, 127.03350],tiles = 'cartodbpositron',zoom_start = 15)
+#legend 수동으로 추가
+template = """
+{% macro html(this, kwargs) %}
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jQuery UI Draggable - Default functionality</title>
+  <link rel="stylesheet" href="//code.jquery.com/ui/1.12.1/themes/base/jquery-ui.css">
+
+  <script src="https://code.jquery.com/jquery-1.12.4.js"></script>
+  <script src="https://code.jquery.com/ui/1.12.1/jquery-ui.js"></script>
+  
+  <script>
+  $( function() {
+    $( "#maplegend" ).draggable({
+                    start: function (event, ui) {
+                        $(this).css({
+                            right: "auto",
+                            top: "auto",
+                            bottom: "auto"
+                        });
+                    }
+                });
+});
+
+  </script>
+</head>
+<body>
+
+<div id='maplegend' class='maplegend' 
+    style='position: absolute; z-index:9999; border:2px solid grey; background-color:rgba(255, 255, 255, 0.8);
+     border-radius:6px; padding: 10px; font-size:14px; right: 20px; bottom: 20px;'>
+     
+<div class='legend-title'>Legend</div>
+<div class='legend-scale'>
+  <ul class='legend-labels'>
+    <li><span style='background:#eb0e0e;font-size: 70%;'>over140</span><span style='background:#ff2600;font-size: 70%;'>over120</span><span style='background:#ff3000;font-size: 70%;'>over100</span><span style='background:#ff3500;font-size: 70%;'>over80
+    </span><span style='background:#ff4000;font-size: 70%;'>over60</span><span style='background:#ff5e00;font-size: 70%;'>over50</span><span style='background:#ff833b;font-size: 70%;'>over40</span><span style='background:#ffa069;font-size: 70%;'>over35</span><span style='background:#ffaf38;font-size: 70%;'>over30</span>
+    <span style='background:#ffd34d;font-size: 70%;'>over25</span><span style='background:#ffe74d;font-size: 70%;'>over20</span><span style='background:#ebff66;font-size: 70%;'>over15</span><span style='background:#c9ff66;font-size: 70%;'>over10</span>
+    <span style='background:#a8ff66;font-size: 70%;'>over5</span><span style='background:#80ff66;font-size: 70%;'>over0</span>
+    </li>
+  </ul>
+</div>
+</div>
+ 
+</body>
+</html>
+
+<style type='text/css'>
+  .maplegend .legend-title {
+    text-align: left;
+    margin-bottom: 5px;
+    font-weight: bold;
+    font-size: 90%;
+    }
+  .maplegend .legend-scale ul {
+    margin: 0;
+    margin-bottom: 5px;
+    padding: 0;
+    float: left;
+    list-style: none;
+    }
+  .maplegend .legend-scale ul li {
+    font-size: 80%;
+    list-style: none;
+    margin-left: 0;
+    line-height: 18px;
+    margin-bottom: 2px;
+    }
+  .maplegend ul.legend-labels li span {
+    display: block;
+    float: left;
+    height: 16px;
+    width: 30px;
+    margin-right: 5px;
+    margin-left: 0;
+    border: 1px solid #999;
+    }
+  .maplegend .legend-source {
+    font-size: 80%;
+    color: #777;
+    clear: both;
+    }
+  .maplegend a {
+    color: #777;
+    }
+</style>
+{% endmacro %}"""
+
+macro = MacroElement()
+macro._template = Template(template)
+m.get_root().add_child(macro)
+
+plugins.TimestampedGeoJson(score_map_wnh,
+                           period = 'PT1H',
+                           duration = 'PT1M',
+                           transition_time = 100,
+                           auto_play = True).add_to(m)
+
+m
+</code>
+</pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669325-68fefc00-5f22-11eb-94e0-4ad24d3041fa.png)
+
+대부분의 종교시설은 빨갛게 (위험하게) 표시되었고, 유동인구 정보가 '50m'단위가 아닌 '동별' 데이터이기 때문에, 시간에 따라 동별로 위험도가 변화하고 있는 것을 확인할 수 있습니다. 그렇지만 40점 점수구간까지는 5점단위로 구간을 두었고, 그렇기 때문에 확진자가 주로 나와서 소분류 점수/중분류 점수를 가진 장소와 그렇지 않고 유동인구점수에만 영향을 받는 장소는 1~2단계 이상의 차이가 나기 때문에 구분될 수 있습니다.
+
+## Application 1: 안전도 길 찾기
+
+안전도를 활용한 application으로 길 찾기를 생각해볼 수 있습니다.
+
+간단하게는 가장 안전한 길을 안내할 수도 있겠지만, 최단 경로 찾기 문제에서 weight를 거리가 아닌 안전도로 사용한다면 무의미하게 아주 빙 돌아서 가는 길을 제안할 것입니다.
+
+따라서 저희는 가장 빠른길 n개를 찾아서, 각 경로의 node별로 25m이내의 건물의 안전도를 모두 더해 node별 안전도를 계산하고 이를 시각화해, 사용자로 하여금 조금 더 안전한 길을 선택하거나, 위험 건물군이 포집된 거리에서는 마스크를 '꼭' 쓸 수 있도록 해 안전한 이동을 유도하는 방법을 제안합니다.
+
+길찾기 알고리즘까지 직접 구현했으면 좋았겠지만, 사용하는 환경에서 서울시 수십만개의 node를 가지고 직접 구현하는데 어려움이 있어 부득이 CH알고리즘 기반의 OSRM Open API를 사용했습니다. http://project-osrm.org/
+
+OSRM is free, open source, and available under the very permissive (simplified) 2-clause BSD license.
+
+제출물의 용량제한으로 부득이 Folium 지도 애니메이션을 gif파일로 대체하였습니다. 원본은 https://colab.research.google.com/drive/1bfqolt23zlTydp-0HHDIdjzFIroIxRGy?usp=sharing 에서 확인하실 수 있습니다.
+
+<pre>
+<code>
+#길찾기 API
+params = (
+    ('overview', 'full'),('steps','false'),('alternatives','3'),('geometries', 'geojson')
+) 
+
+url = 'http://router.project-osrm.org/route/v1/foot/127.034875,37.562240;127.032960,37.564626'
+response = requests.get(url, params=params)
+response= response.json()
+</code>
+</pre>
+
+<pre>
+<code>
+cord =(((response['routes'])[0])['geometry']['coordinates'])        #첫 번째 루트
+for each in np.arange(0,len(cord)):
+    cord[each].reverse()
+cord2 = (((response['routes'])[1])['geometry']['coordinates'])      #두 번째 루트
+for each in np.arange(0,len(cord2)):
+    cord2[each].reverse()
+cord_df = pd.DataFrame(cord,columns=['lat','lon'])                  #첫번째 루트 좌표
+cord2_df = pd.DataFrame(cord2,columns=['lat','lon'])                #두번째 루트 좌표
+</code>
+</pre>
+
+<pre>
+<code>
+#시각화및 유동인구점수를 위한 처리
+cord_df['time'] = datetime.datetime(2020, 3, 3, hour=0, minute = 0)
+cords_df = cord_df.loc[cord_df.index.repeat(24)].copy()
+cords_df = cords_df.reset_index(drop=True)
+cords_df_d = cords_df.to_dict()
+#임의의 날짜 (3월3일) 을 고름
+start = datetime.datetime(2020, 3, 3, hour=0, minute = 0)
+end = datetime.datetime(2020,3, 3, hour =23, minute = 0)
+timeindex = pd.date_range(start, end, freq='H')
+#시간 처리
+for i in range(0,len(cords_df_d['time'])):
+    cords_df_d['time'][i] = timeindex[i%24]
+cords_df = pd.DataFrame(cords_df_d)
+</code>
+</pre>
+
+<pre>
+<code>
+#시각화및 유동인구점수를 위한 처리
+cord2_df['time'] = datetime.datetime(2020, 3, 3, hour=0, minute = 0)
+cords2_df = cord2_df.loc[cord2_df.index.repeat(24)].copy()
+cords2_df = cords2_df.reset_index(drop=True)
+cords2_df_d = cords2_df.to_dict()
+for i in range(0,len(cords2_df_d['time'])):
+    cords2_df_d['time'][i] = timeindex[i%24]
+cords2_df = pd.DataFrame(cords2_df_d)
+</code>
+</pre>
+
+<pre>
+<code>
+#각 노드에 대한 안전도 계산
+for index in tqdm(cords_df.index):
+    node_score = 0
+    t_lat = float(cords_df['lat'][index])
+    t_lon = float(cords_df['lon'][index])
+    t_coord = [t_lat, t_lon]
+    time = cords_df['time'][index]
+    tmp = wnh[wnh['time'] == time]
+    for k in tmp.index:
+        lat = float(wnh['위도'][k])
+        lon = float(wnh['경도'][k])
+        coord = [lat,lon]
+        d = haversine(t_coord, coord, unit='m')
+        if d < 25:
+            node_score += wnh['final_score'][k]
+        else:
+            continue
+    cords_df.loc[index,'node_score'] = node_score
+</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 432/432 [00:29<00:00, 14.53it/s]
+</code>
+</pre>
+
+
+<pre>
+<code>
+for index in tqdm(cords2_df.index):
+    node_score = 0
+    t_lat = float(cords2_df['lat'][index])
+    t_lon = float(cords2_df['lon'][index])
+    t_coord = [t_lat, t_lon]
+    time = cords2_df['time'][index]
+    tmp = wnh[wnh['time'] == time]
+    for k in tmp.index:
+        lat = float(wnh['위도'][k])
+        lon = float(wnh['경도'][k])
+        coord = [lat,lon]
+        d = haversine(t_coord, coord, unit='m')
+        if d < 25:
+            node_score += wnh['final_score'][k]
+        else:
+            continue
+    cords2_df.loc[index,'node_score'] = node_score
+</code>
+</pre>
+
+<pre>
+<code>
+100%|██████████| 312/312 [00:21<00:00, 14.51it/s]
+</code>
+</pre>
+
+<pre>
+<code>
+def fillcolor(df):
+    df['fillColor'] = '#ff0800'
+    df.loc[df['node_score']<300 , 'fillColor'] = '#ff2600'
+    df.loc[df['node_score']<250 , 'fillColor'] = '#ff5e00'
+    df.loc[df['node_score']<200 , 'fillColor'] = '#ff7300'
+    df.loc[df['node_score']<150 , 'fillColor'] = '#ff9900'
+    df.loc[df['node_score']<100 , 'fillColor'] = '#ffd54d'
+    df.loc[df['node_score']<50 , 'fillColor'] = '#ffe74d'
+    df.loc[df['node_score']<25 , 'fillColor'] = '#e5ff66'
+    df.loc[df['node_score']<15 , 'fillColor'] = '#b5ff66'
+    df.loc[df['node_score']<5 , 'fillColor'] = '#36ff3c'
+        
+fillcolor(cords_df)
+fillcolor(cords2_df)
 
 </code>
 </pre>
 
 <pre>
 <code>
+#json data 생성 함수
+def create_line(df):
+    lines = []
+    for index in range(0,len(df.index)-24):
+        line={
+            'coordinates':[
+                           [df.loc[index,'lon'],df.loc[index,'lat']],
+                           [df.loc[index+24,'lon'],df.loc[index+24,'lat']]
+            ],
+            'dates':[str(df.loc[index,'time']),str(df.loc[index+24,'time'])],
+            'color': df.loc[index,'fillColor']
+        }
+        lines.append(line)
 
+    return lines
+
+lines = create_line(cords_df)
+lines2 = create_line(cords2_df)
 </code>
 </pre>
 
 <pre>
 <code>
-
+#route1
+features = [ 
+            { 
+                'type': 'Feature', 
+             'geometry': { 
+                 'type': 'LineString', 
+                 'coordinates': line['coordinates'], 
+                 }, 
+             'properties': { 
+                 'times': line['dates'], 
+                 'style': { 
+                     'color': line['color'],  
+                     } 
+                 } 
+             } for line in lines 
+            ]
+#route2
+features2 = [ 
+            { 
+                'type': 'Feature', 
+             'geometry': { 
+                 'type': 'LineString', 
+                 'coordinates': line['coordinates'], 
+                 }, 
+             'properties': { 
+                 'times': line['dates'], 
+                 'style': { 
+                     'color': line['color'],  
+                     } 
+                 } 
+             } for line in lines2
+            ]
 </code>
 </pre>
 
 <pre>
 <code>
+m= folium.Map(location=[37.56310, 127.03350], tiles = 'cartodbpositron',zoom_start=17)
+#route1
+plugins.TimestampedGeoJson({'type': 'FeatureCollection', 'features': features }, 
+                           period='PT1H',
+                           duration = 'PT1M',
+                           transition_time = 100,
+                           auto_play = False,
+                           add_last_point=False).add_to(m)
+#route2
+plugins.TimestampedGeoJson({'type': 'FeatureCollection', 'features': features2 }, 
+                           period='PT1H',
+                           duration = 'PT1M',
+                           transition_time = 100,
+                           auto_play = False,
+                           add_last_point=False).add_to(m)
 
+#좌표표시
+plugins.MousePosition().add_to(m)
+
+#출발지점/도착지점 표식 
+for i in np.arange(0,len(cord2)):
+    if i == 0:
+        folium.Marker(cord2[i],popup='Starting Point', icon=folium.Icon(icon='star',color='blue')).add_to(m)
+    elif i == len(cord2)-1:
+        folium.Marker(cord2[i],popup='Target Point', icon=folium.Icon(icon='flag',color='blue')).add_to(m)
+
+#위에서 구했던 위험도 
+plugins.TimestampedGeoJson(score_map_wnh,
+                           period = 'PT1H',
+                           duration = 'PT1M',
+                           transition_time = 100,
+                           auto_play = False).add_to(m)
+
+m
 </code>
 </pre>
+
+![](https://user-images.githubusercontent.com/38639197/105669450-a82d4d00-5f22-11eb-8e66-861556a9912c.png)
+
+위와같이 출발지 (별 표시)에서 목표지(깃발 표시) 까지 가는 경로를 2개 표시해주고, 경로상에 안전도를 표시해준다면, 사용자는 조금 더 안전한 경로로 우회해서 가거나, 우회하지 않더라도 그 경로상에 경각심을 주어 마스크를 잘 착용할 수 있도록 유도할 수 있을 것입니다.
+
+## Application 2: 안전도 기반 장소추천
+
+안전도를 기반으로 사용자에게 안전도가 높은 지역 (즉, 유동인구가 적고 감염이 발생하지 않은 카테고리)의 장소를 추천할 수 있습니다.
+
+예를 들어 현재시각이 2020년 3월 3일 19:00 일 때, 한식집에 가고자 한다면 다음과 같이 추천을 받을 수 있을 것입니다.
+
+코로나가 지속적으로 반복해서 발생하는 몇몇 카테고리를 제외하면, 대부분은 유동인구 점수의 영향을 많이 받게됩니다. 따라서 점수가 낮은 곳으로 - 즉, 유동인구가 적어진 곳으로 사용자들을 유도할 수 있다면, 유동인구가 사라져 힘들어진 상권도 살리고, 코로나 집단감염도 예방하는 두 가지 효과를 얻을 수 있을것이라고 생각합니다.
 
 <pre>
 <code>
-
+seongdong_score_wtd[(seongdong_score_wtd['상권업종중분류명']=='한식') & (seongdong_score_wtd['time']=='2020-03-03 19:00:00')].sort_values(by=['final_score'], axis=0)
 </code>
 </pre>
 
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
-
-<pre>
-<code>
-
-</code>
-</pre>
+![](https://user-images.githubusercontent.com/38639197/105669587-ec205200-5f22-11eb-9b5d-546605a98e15.png)
